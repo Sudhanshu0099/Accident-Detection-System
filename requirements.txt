@@ -1,0 +1,5 @@
+streamlit>=1.40,<2
+ultralytics>=8.3,<9
+Pillow>=10.0
+numpy>=2.0,<2.2
+streamlit-webrtc>=0.79,<1
