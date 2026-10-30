@@ -239,43 +239,83 @@ def alert_message(filename: str, accident_count: int, confidence_max: float) -> 
         "Automated model output. Verify the scene; do not treat this message as confirmed emergency dispatch."
     )
 
-
 def send_telegram_alert(message: str, image_bytes: bytes) -> None:
     token = setting("TELEGRAM_BOT_TOKEN")
     chat_id = setting("TELEGRAM_CHAT_ID")
+
+    if not token or not chat_id:
+        raise RuntimeError("Telegram bot token or chat ID is missing.")
+
     boundary = "----ImpactCrashAlertBoundary"
     fields = [
         ("chat_id", chat_id.encode()),
         ("caption", message.encode()),
     ]
+
     body = bytearray()
+
     for name, value in fields:
         body.extend(f"--{boundary}\r\n".encode())
-        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        body.extend(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        )
         body.extend(value + b"\r\n")
+
     body.extend(f"--{boundary}\r\n".encode())
-    body.extend(b'Content-Disposition: form-data; name="photo"; filename="crash-detection.png"\r\n')
+    body.extend(
+        b'Content-Disposition: form-data; name="photo"; '
+        b'filename="crash-detection.png"\r\n'
+    )
     body.extend(b"Content-Type: image/png\r\n\r\n")
     body.extend(image_bytes + b"\r\n")
     body.extend(f"--{boundary}--\r\n".encode())
-    request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendPhoto",
-        data=bytes(body),
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            if response.status != 200:
-                raise RuntimeError(f"Telegram returned HTTP {response.status}.")
-            result = json.loads(response.read().decode("utf-8"))
-            if not result.get("ok"):
-                raise RuntimeError("Telegram rejected the alert request.")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Telegram returned HTTP {exc.code}.") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError("Could not connect to Telegram.") from exc
 
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+
+    # Three attempts maximum, including the initial attempt.
+    for attempt in range(3):
+        request = urllib.request.Request(
+            url,
+            data=bytes(body),
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}"
+            },
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                result = json.loads(response.read().decode("utf-8"))
+
+            if not result.get("ok"):
+                description = result.get(
+                    "description", "Telegram rejected the alert."
+                )
+                error_code = result.get("error_code", "unknown")
+                raise RuntimeError(
+                    f"Telegram API error {error_code}: {description}"
+                )
+
+            return  # Telegram confirmed successful delivery.
+
+        except urllib.error.HTTPError as exc:
+            details = exc.read().decode("utf-8", errors="replace")
+            retryable = exc.code == 429 or 500 <= exc.code <= 599
+
+            if not retryable or attempt == 2:
+                raise RuntimeError(
+                    f"Telegram HTTP {exc.code}: {details[:500]}"
+                ) from None
+
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt == 2:
+                reason = getattr(exc, "reason", exc)
+                raise RuntimeError(
+                    f"Telegram connection failed after 3 attempts: {reason}"
+                ) from None
+
+        # Wait 1 second, then 2 seconds before subsequent attempts.
+        time.sleep(2 ** attempt)
 
 def send_email_alert(subject: str, message: str, image_bytes: bytes) -> None:
     email = EmailMessage()
@@ -648,14 +688,26 @@ elif mode == "Video scan":
             else:
                 detector = cached_model(str(model_path.resolve()), model_path.stat().st_mtime)
                 total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                video_fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
                 progress = st.progress(0)
                 frame_display = st.empty()
                 status = st.empty()
+                st.markdown("### Live accident results")
+                with st.container(border=True):
+                    latest_accident_frame = st.empty()
+                    latest_accident_frame.info(
+                        "No accident frame detected yet. Captured frames and details will appear here during the scan."
+                    )
+                    accident_details_summary = st.empty()
+                    accident_details_display = st.empty()
+                    accident_frame_gallery = st.empty()
                 consecutive_accident_frames = 0
                 frame_number = 0
                 negative_frames = 0
                 active_incident = None
                 incidents = []
+                accident_frame_records = []
+                recent_accident_frames = []
                 while True:
                     success, frame = cap.read()
                     if not success:
@@ -669,7 +721,12 @@ elif mode == "Video scan":
                         names = detector.names
                         class_name = names.get(class_id, str(class_id)) if isinstance(names, dict) else names[class_id]
                         if str(class_name).upper() == "ACCIDENT":
-                            accident_boxes.append(score)
+                            coordinates = [round(float(value), 1) for value in box.xyxy[0].tolist()]
+                            accident_boxes.append({
+                                "confidence": score,
+                                "coordinates": coordinates,
+                                "class": str(class_name).upper(),
+                            })
                     annotated_frame = prediction.plot()
                     frame_rgb = cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB)
                     frame_display.image(frame_rgb, channels="RGB", caption=f"Video frame {frame_number}", width="stretch")
@@ -686,8 +743,76 @@ elif mode == "Video scan":
                                 "image": None,
                                 "alert_outcomes": [],
                                 "alerted": False,
+                                "detections": [],
                             }
-                        frame_confidence = max(accident_boxes)
+                        frame_confidence = max(item["confidence"] for item in accident_boxes)
+                        frame_time = frame_number / video_fps if video_fps > 0 else None
+                        for item in accident_boxes:
+                            x1, y1, x2, y2 = item["coordinates"]
+                            accident_frame_records.append({
+                                "Frame": frame_number,
+                                "Time (s)": round(frame_time, 2) if frame_time is not None else "—",
+                                "Class": item["class"],
+                                "Confidence": item["confidence"],
+                                "X1": x1,
+                                "Y1": y1,
+                                "X2": x2,
+                                "Y2": y2,
+                            })
+                        active_incident["detections"].extend(accident_frame_records[-len(accident_boxes):])
+
+                        # Update the result area on every positive frame, without waiting
+                        # for the incident confirmation window or full video completion.
+                        latest_accident_frame.image(
+                            frame_rgb,
+                            channels="RGB",
+                            caption=(
+                                f"Accident detected · frame {frame_number} · "
+                                f"{frame_confidence:.0%} confidence"
+                            ),
+                            width="stretch",
+                        )
+                        frame_encoded_ok, frame_encoded = cv2.imencode(
+                            ".jpg",
+                            annotated_frame,
+                            [cv2.IMWRITE_JPEG_QUALITY, 78],
+                        )
+                        if frame_encoded_ok:
+                            recent_accident_frames.append({
+                                "frame_number": frame_number,
+                                "confidence": frame_confidence,
+                                "image": frame_encoded.tobytes(),
+                            })
+                            del recent_accident_frames[:-6]
+                            with accident_frame_gallery.container():
+                                st.caption("Recent accident frames")
+                                gallery_columns = st.columns(3)
+                                for gallery_index, captured_frame in enumerate(recent_accident_frames):
+                                    with gallery_columns[gallery_index % 3]:
+                                        st.image(
+                                            captured_frame["image"],
+                                            caption=(
+                                                f"Frame {captured_frame['frame_number']} · "
+                                                f"{captured_frame['confidence']:.0%} confidence"
+                                            ),
+                                            width="stretch",
+                                        )
+                        if len(accident_frame_records) == 1 or len(accident_frame_records) % 10 == 0:
+                            accident_details_summary.caption(
+                                f"{len(accident_frame_records)} accident detection(s) across "
+                                f"{len({record['Frame'] for record in accident_frame_records})} frame(s). "
+                                "Coordinates are pixel boxes: X1, Y1, X2, Y2."
+                            )
+                            accident_details_display.dataframe(
+                                accident_frame_records,
+                                height=360,
+                                hide_index=True,
+                                column_config={
+                                    "Confidence": st.column_config.ProgressColumn(
+                                        "Confidence", min_value=0, max_value=1, format="%.0%%"
+                                    )
+                                },
+                            )
                         if frame_confidence >= active_incident["best_confidence"]:
                             encoded_ok, encoded = cv2.imencode(".png", annotated_frame)
                             if encoded_ok:
@@ -696,15 +821,43 @@ elif mode == "Video scan":
                                 active_incident["image"] = encoded.tobytes()
                         if consecutive_accident_frames >= 3 and not active_incident["alerted"]:
                             event_number = len(incidents) + 1
+                            coordinate_summary = "; ".join(
+                                f"({item['coordinates'][0]}, {item['coordinates'][1]}, "
+                                f"{item['coordinates'][2]}, {item['coordinates'][3]})"
+                                for item in accident_boxes
+                            )
                             message = alert_message(
                                 f"{uploaded_video.name} · incident {event_number} · frame {frame_number}",
                                 len(accident_boxes),
                                 frame_confidence,
                             )
+                            message += (
+                                f"\nFrame number: {frame_number}"
+                                + (f"\nVideo time: {frame_time:.2f} seconds" if frame_time is not None else "")
+                                + f"\nBounding boxes (x1, y1, x2, y2): {coordinate_summary}"
+                            )
+                            alert_image_ok, alert_image = cv2.imencode(".png", annotated_frame)
                             active_incident["alert_outcomes"] = dispatch_accident_alerts(
-                                message, active_incident["image"]
+                                message,
+                                alert_image.tobytes() if alert_image_ok else active_incident["image"],
                             )
                             active_incident["alerted"] = True
+                            for channel, delivered, detail in active_incident["alert_outcomes"]:
+                                if channel == "Alerts" and not delivered:
+                                    st.toast(
+                                        "Accident detected, but no alert channels are configured.",
+                                        icon="⚠️",
+                                    )
+                                elif delivered:
+                                    st.toast(
+                                        f"{channel} alert sent for incident {event_number}.",
+                                        icon="✅",
+                                    )
+                                else:
+                                    st.toast(
+                                        f"{channel} alert failed for incident {event_number}: {detail}",
+                                        icon="⚠️",
+                                    )
                     else:
                         consecutive_accident_frames = 0
                         if active_incident is not None:
@@ -721,9 +874,59 @@ elif mode == "Video scan":
                     incidents.append(active_incident)
 
                 if incidents:
+                    st.markdown("### Accident key frames")
+                    st.caption(
+                        "One strongest-confidence frame for each detected accident incident. "
+                        "Frame numbers refer to the original video."
+                    )
+                    incident_columns = st.columns(2, gap="large")
+                    for incident_number, incident in enumerate(incidents, start=1):
+                        incident_frames = sorted({
+                            detection["Frame"]
+                            for detection in incident["detections"]
+                        })
+                        frame_ranges = []
+                        if incident_frames:
+                            range_start = range_end = incident_frames[0]
+                            for detected_frame in incident_frames[1:]:
+                                if detected_frame == range_end + 1:
+                                    range_end = detected_frame
+                                else:
+                                    frame_ranges.append((range_start, range_end))
+                                    range_start = range_end = detected_frame
+                            frame_ranges.append((range_start, range_end))
+                        detected_frames_text = ", ".join(
+                            str(start) if start == end else f"{start}–{end}"
+                            for start, end in frame_ranges
+                        ) or str(incident["best_frame_number"])
+
+                        with incident_columns[(incident_number - 1) % 2]:
+                            with st.container(border=True):
+                                st.image(
+                                    incident["image"],
+                                    caption=(
+                                        f"Incident {incident_number} · key frame "
+                                        f"{incident['best_frame_number']} · "
+                                        f"{incident['best_confidence']:.0%} confidence"
+                                    ),
+                                    width="stretch",
+                                )
+                                st.caption(f"Accident detected in frame(s): {detected_frames_text}")
+                                if incident["alert_outcomes"]:
+                                    alert_status = " · ".join(
+                                        f"{channel} sent" if delivered
+                                        else f"{channel} not sent: {_detail}"
+                                        for channel, delivered, _detail in incident["alert_outcomes"]
+                                    )
+                                    st.caption(f"Alerts · {alert_status}")
+                                elif not incident["alerted"]:
+                                    st.caption("No alert sent · detection was not sustained for confirmation.")
+
+                if incidents:
                     for incident_number, incident in enumerate(incidents, start=1):
                         history_alerts = [
-                            f"{channel} alert {'sent' if delivered else 'not sent'}"
+                            f"{channel} alert sent" if delivered
+                            else f"{channel} alert not sent: {_detail}"
                             for channel, delivered, _detail in incident["alert_outcomes"]
                         ]
                         if not incident["alerted"]:
@@ -745,26 +948,28 @@ elif mode == "Video scan":
                     })
 
                 if incidents:
-                    st.markdown("### Accident results")
-                    for incident_number, incident in enumerate(incidents, start=1):
-                        with st.container(border=True):
-                            st.image(
-                                incident["image"],
-                                caption=f"Incident {incident_number} · detected at frame {incident['best_frame_number']}",
-                                width="stretch",
-                            )
-                            if incident["alert_outcomes"]:
-                                alert_messages = [
-                                    f"{channel} alert sent" if delivered else f"{channel} alert not sent"
-                                    for channel, delivered, _detail in incident["alert_outcomes"]
-                                ]
-                                st.caption(" · ".join(alert_messages))
-                            elif incident["alerted"]:
-                                st.caption("No email or Telegram alert channel is configured.")
-                            else:
-                                st.caption("No alert sent · the detection was not sustained.")
+                    st.success(
+                        f"Video scan complete · {len(incidents)} incident(s) recorded. "
+                        "The live evidence and frame details remain visible above."
+                    )
                 else:
                     st.info("Video scan complete. No accident detections were found.")
+                if accident_frame_records:
+                    accident_details_summary.caption(
+                        f"{len(accident_frame_records)} accident detection(s) across "
+                        f"{len({record['Frame'] for record in accident_frame_records})} frame(s). "
+                        "Coordinates are pixel boxes: X1, Y1, X2, Y2."
+                    )
+                    accident_details_display.dataframe(
+                        accident_frame_records,
+                        height=360,
+                        hide_index=True,
+                        column_config={
+                            "Confidence": st.column_config.ProgressColumn(
+                                "Confidence", min_value=0, max_value=1, format="%.0%%"
+                            )
+                        },
+                    )
         except Exception as exc:
             st.error(f"Video processing failed: {exc}")
         finally:
